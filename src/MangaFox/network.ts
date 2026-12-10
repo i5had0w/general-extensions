@@ -19,7 +19,7 @@ export class MangaFoxInterceptor extends PaperbackInterceptor {
         referer: `${DOMAIN}/`,
         "user-agent": await Application.getDefaultUserAgent(),
       },
-      cookies: { ...request.cookies, name: "isAdult", value: "1", domain: "fanfox.net" },
+      cookies: { ...request.cookies, isAdult: "1" },
     };
   }
 
