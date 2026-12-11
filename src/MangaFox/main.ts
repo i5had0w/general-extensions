@@ -45,6 +45,11 @@ import { DOMAIN, type Metadata } from "./models";
 import { MangaFoxInterceptor } from "./network";
 import type MangaFoxConfig from "./pbconfig";
 
+type CacheEntry<T> = { value: T; expiresAt: number };
+
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 100;
+
 // Main extension class
 export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
   // Implementation of the main rate limiter
@@ -60,6 +65,9 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
   cookieStorageInterceptor = new CookieStorageInterceptor({
     storage: "stateManager",
   });
+
+  private mangaDetailsCache = new Map<string, CacheEntry<SourceManga>>();
+  private chapterListCache = new Map<string, CacheEntry<Chapter[]>>();
 
   // Method from the Extension interface which we implement, initializes the rate limiter, interceptor, discover sections and search filters
   async initialise(): Promise<void> {
@@ -509,6 +517,9 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
 
   // Populates the title details
   async getMangaDetails(mangaId: string): Promise<SourceManga> {
+    const cachedManga = getCachedValue(this.mangaDetailsCache, mangaId);
+    if (cachedManga) return cachedManga;
+
     const request = {
       url: withTrailingSlash(
         new URL(DOMAIN).addPathComponent("manga").addPathComponent(mangaId).toString(),
@@ -584,7 +595,7 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
       contentRating = ContentRating.MATURE;
     }
 
-    return {
+    const manga: SourceManga = {
       mangaId: mangaId,
       mangaInfo: {
         primaryTitle: title,
@@ -599,10 +610,18 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
         contentRating: contentRating,
       },
     };
+
+    setCachedValue(this.mangaDetailsCache, mangaId, manga);
+    return manga;
   }
 
   // Populates the chapter list
   async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
+    const cachedChapters = getCachedValue(this.chapterListCache, sourceManga.mangaId);
+    if (cachedChapters) {
+      return cachedChapters.map((chapter) => ({ ...chapter, sourceManga }));
+    }
+
     const request = {
       url: withTrailingSlash(
         new URL(DOMAIN).addPathComponent("manga").addPathComponent(sourceManga.mangaId).toString(),
@@ -637,7 +656,9 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
     }
 
     // Reverse to show newest chapters first
-    return chapters.reverse();
+    chapters.reverse();
+    setCachedValue(this.chapterListCache, sourceManga.mangaId, chapters);
+    return chapters;
   }
 
   async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
@@ -716,15 +737,12 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
 
             if (pagesNumber > 0) {
               const pageBase = request.url.substring(0, request.url.lastIndexOf("/"));
+              const pageScripts = Array.from({ length: pagesNumber }, () => "");
 
-              // Fetch each page
-              for (let i = 1; i <= pagesNumber; i++) {
-                let responseString = "";
-
-                // Try up to 3 times to get the page
-                for (let tr = 1; tr <= 3; tr++) {
+              const fetchPageScript = async (pageNumber: number, key: string): Promise<string> => {
+                for (let attempt = 1; attempt <= 3; attempt++) {
                   const pageRequest = {
-                    url: `${pageBase}/chapterfun.ashx?cid=${numericChapterId}&page=${i}&key=${secretKey}`,
+                    url: `${pageBase}/chapterfun.ashx?cid=${numericChapterId}&page=${pageNumber}&key=${key}`,
                     method: "GET",
                     headers: {
                       Referer: request.url,
@@ -737,44 +755,67 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
 
                   try {
                     const [_, buffer] = await Application.scheduleRequest(pageRequest);
-                    responseString = Application.arrayBufferToUTF8String(buffer);
-                    if (responseString) {
-                      secretKey = ""; // Clear key after successful request
-                      break;
-                    }
-                  } catch (err) {
-                    if (err instanceof CloudflareError) throw err;
-                    console.error(`Error on attempt ${tr} for page ${i}:`, err);
-                    // Continue to next attempt
+                    const responseString = Application.arrayBufferToUTF8String(buffer);
+                    if (responseString) return responseString;
+                  } catch (error) {
+                    if (error instanceof CloudflareError) throw error;
+                    console.error(`Error on attempt ${attempt} for page ${pageNumber}:`, error);
                   }
                 }
+                return "";
+              };
 
-                if (responseString) {
-                  try {
-                    const deobfuscatedPageScript = (
-                      (0, eval)(responseString.replace("eval", "")) as unknown as {
-                        toString(): string;
-                      }
-                    ).toString();
+              // The server consumes the key on the first successful page request.
+              let firstSuccessfulPage = 0;
+              for (let pageNumber = 1; pageNumber <= pagesNumber; pageNumber++) {
+                const responseString = await fetchPageScript(pageNumber, secretKey);
+                if (!responseString) continue;
 
-                    // Extract base link and image link
-                    const baseLinkStartPos = deobfuscatedPageScript.indexOf("pix=") + 5;
-                    const baseLink = deobfuscatedPageScript.substring(
-                      baseLinkStartPos,
-                      deobfuscatedPageScript.indexOf(";", baseLinkStartPos) - 1,
-                    );
+                pageScripts[pageNumber - 1] = responseString;
+                secretKey = "";
+                firstSuccessfulPage = pageNumber;
+                break;
+              }
 
-                    const imageLinkStartPos = deobfuscatedPageScript.indexOf("pvalue=") + 9;
-                    const imageLinkEndPos = deobfuscatedPageScript.indexOf('"', imageLinkStartPos);
-                    const imageLink = deobfuscatedPageScript.substring(
-                      imageLinkStartPos,
-                      imageLinkEndPos,
-                    );
-
-                    pages.push(normalizeImageUrl(`${baseLink}${imageLink}`));
-                  } catch (e) {
-                    console.error(`Error processing page ${i}:`, e);
+              if (firstSuccessfulPage > 0) {
+                let nextPage = firstSuccessfulPage + 1;
+                const workerCount = Math.min(2, pagesNumber - firstSuccessfulPage);
+                const workers = Array.from({ length: workerCount }, async () => {
+                  while (nextPage <= pagesNumber) {
+                    const pageNumber = nextPage++;
+                    pageScripts[pageNumber - 1] = await fetchPageScript(pageNumber, secretKey);
                   }
+                });
+                await Promise.all(workers);
+              }
+
+              for (let index = 0; index < pageScripts.length; index++) {
+                const responseString = pageScripts[index];
+                if (!responseString) continue;
+
+                try {
+                  const deobfuscatedPageScript = (
+                    (0, eval)(responseString.replace("eval", "")) as unknown as {
+                      toString(): string;
+                    }
+                  ).toString();
+
+                  const baseLinkStartPos = deobfuscatedPageScript.indexOf("pix=") + 5;
+                  const baseLink = deobfuscatedPageScript.substring(
+                    baseLinkStartPos,
+                    deobfuscatedPageScript.indexOf(";", baseLinkStartPos) - 1,
+                  );
+
+                  const imageLinkStartPos = deobfuscatedPageScript.indexOf("pvalue=") + 9;
+                  const imageLinkEndPos = deobfuscatedPageScript.indexOf('"', imageLinkStartPos);
+                  const imageLink = deobfuscatedPageScript.substring(
+                    imageLinkStartPos,
+                    imageLinkEndPos,
+                  );
+
+                  pages.push(normalizeImageUrl(`${baseLink}${imageLink}`));
+                } catch (error) {
+                  console.error(`Error processing page ${index + 1}:`, error);
                 }
               }
             }
@@ -872,6 +913,35 @@ function normalizeImageUrl(url: string): string {
 
 function withTrailingSlash(url: string): string {
   return url.endsWith("/") ? url : `${url}/`;
+}
+
+function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string): T | undefined {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key);
+    return undefined;
+  }
+
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.value;
+}
+
+function setCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
+  const now = Date.now();
+  for (const [cachedKey, entry] of cache) {
+    if (entry.expiresAt <= now) cache.delete(cachedKey);
+  }
+
+  cache.delete(key);
+  cache.set(key, { value, expiresAt: now + CACHE_TTL_MS });
+
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
 }
 
 const parseDate = (date: string): Date => {
