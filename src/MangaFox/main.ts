@@ -618,7 +618,7 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
       const date = parseDate($("p.title2", chapter).html() ?? "");
       const chapterIdRaw = $(chapter).attr("href")?.trim();
 
-      const chapterId = chapterIdRaw?.match(/\/manga\/[^/]+\/([^/?#]+)/)?.[1];
+      const chapterId = chapterIdRaw?.match(/\/manga\/[^/]+\/(?:v[^/]+\/)?(c[^/?#]+)/i)?.[1];
 
       if (!chapterId) continue;
 
