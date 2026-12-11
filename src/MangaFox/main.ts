@@ -68,6 +68,10 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
 
   private mangaDetailsCache = new Map<string, CacheEntry<SourceManga>>();
   private chapterListCache = new Map<string, CacheEntry<Chapter[]>>();
+  private chapterDetailsCache = new Map<
+    string,
+    CacheEntry<Extract<ChapterDetails, { pages: string[] }>>
+  >();
 
   // Method from the Extension interface which we implement, initializes the rate limiter, interceptor, discover sections and search filters
   async initialise(): Promise<void> {
@@ -662,6 +666,10 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
   }
 
   async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
+    const cacheKey = JSON.stringify([chapter.sourceManga.mangaId, chapter.chapterId]);
+    const cachedDetails = getCachedValue(this.chapterDetailsCache, cacheKey);
+    if (cachedDetails) return { ...cachedDetails, pages: [...cachedDetails.pages] };
+
     console.log(`Fetching chapter details for ${chapter.chapterId}`);
 
     const request = {
@@ -779,7 +787,7 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
 
               if (firstSuccessfulPage > 0) {
                 let nextPage = firstSuccessfulPage + 1;
-                const workerCount = Math.min(2, pagesNumber - firstSuccessfulPage);
+                const workerCount = Math.min(4, pagesNumber - firstSuccessfulPage);
                 const workers = Array.from({ length: workerCount }, async () => {
                   while (nextPage <= pagesNumber) {
                     const pageNumber = nextPage++;
@@ -867,11 +875,13 @@ export class MangaFoxExtension implements ExtensionImpl<typeof MangaFoxConfig> {
 
       console.log(`Successfully extracted ${pages.length} pages`);
 
-      return {
+      const details: Extract<ChapterDetails, { pages: string[] }> = {
         id: chapter.chapterId,
         mangaId: chapter.sourceManga.mangaId,
         pages: pages,
       };
+      setCachedValue(this.chapterDetailsCache, cacheKey, { ...details, pages: [...details.pages] });
+      return details;
     } catch (error) {
       if (error instanceof CloudflareError) throw error;
       console.error(
