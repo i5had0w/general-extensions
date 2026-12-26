@@ -3,7 +3,6 @@
 
 import {
   BasicRateLimiter,
-  ContentRating,
   DiscoverSectionType,
   type Chapter,
   type ChapterDetails,
@@ -24,6 +23,8 @@ import {
   langPopup,
   Language,
   TitleDetailView,
+  toMangaPageUrl,
+  toSearchResultItems,
   type MangaPlusMetadata,
   type MangaPlusResponse,
 } from "./MangaPlusHelper";
@@ -37,10 +38,18 @@ import type MangaPlusConfig from "./pbconfig";
 
 const BASE_URL = "https://mangaplus.shueisha.co.jp";
 const API_URL = "https://jumpg-webapi.tokyo-cdn.com/api";
+const TITLE_DETAIL_CACHE_TTL_MS = 30_000;
+const MAX_TITLE_DETAIL_CACHE_ENTRIES = 50;
 
 const langCode = Language.ENGLISH;
 
 export class MangaPlusExtension implements ExtensionImpl<typeof MangaPlusConfig> {
+  private readonly titleDetailsCache = new Map<
+    string,
+    { view: TitleDetailView; expiresAt: number }
+  >();
+  private readonly titleDetailsInFlight = new Map<string, Promise<TitleDetailView>>();
+
   globalRateLimiter = new BasicRateLimiter("rateLimiter", {
     numberOfRequests: 10,
     bufferInterval: 1,
@@ -59,43 +68,57 @@ export class MangaPlusExtension implements ExtensionImpl<typeof MangaPlusConfig>
     this.registerInterceptors();
   }
 
-  async getMangaDetails(mangaId: string): Promise<SourceManga> {
+  private async getTitleDetail(mangaId: string): Promise<TitleDetailView> {
+    const cached = this.titleDetailsCache.get(mangaId);
+    if (cached && cached.expiresAt > Date.now()) return cached.view;
+    if (cached) this.titleDetailsCache.delete(mangaId);
+
+    const inFlight = this.titleDetailsInFlight.get(mangaId);
+    if (inFlight) return inFlight;
+
     const request = {
-      url: `${API_URL}/title_detailV3?title_id=${mangaId}&format=json`,
+      url: `${API_URL}/title_detailV3?title_id=${encodeURIComponent(mangaId)}&format=json`,
       method: "GET",
     };
+    const requestPromise = (async () => {
+      const response = (await Application.scheduleRequest(request))[1];
+      return TitleDetailView.fromJson(Application.arrayBufferToUTF8String(response));
+    })();
+    this.titleDetailsInFlight.set(mangaId, requestPromise);
 
-    const response = (await Application.scheduleRequest(request))[1];
-    const result = TitleDetailView.fromJson(Application.arrayBufferToUTF8String(response));
+    try {
+      const view = await requestPromise;
+      this.titleDetailsCache.set(mangaId, {
+        view,
+        expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
+      });
+      if (this.titleDetailsCache.size > MAX_TITLE_DETAIL_CACHE_ENTRIES) {
+        const oldestId = this.titleDetailsCache.keys().next().value;
+        if (oldestId !== undefined) this.titleDetailsCache.delete(oldestId);
+      }
+      return view;
+    } finally {
+      this.titleDetailsInFlight.delete(mangaId);
+    }
+  }
 
+  async getMangaDetails(mangaId: string): Promise<SourceManga> {
+    const result = await this.getTitleDetail(mangaId);
     return result.toSourceManga();
   }
 
   private async getThumbnailUrl(mangaId: string): Promise<string> {
-    const request = {
-      url: `${API_URL}/title_detailV3?title_id=${mangaId}&format=json`,
-      method: "GET",
-    };
-
-    const response = (await Application.scheduleRequest(request))[1];
-    const result = TitleDetailView.fromJson(Application.arrayBufferToUTF8String(response));
-
+    const result = await this.getTitleDetail(mangaId);
     return result.title?.portraitImageUrl ?? "";
   }
 
   async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
-    const request = {
-      url: `${API_URL}/title_detailV3?title_id=${sourceManga.mangaId}&format=json`,
-      method: "GET",
-    };
-
-    const response = (await Application.scheduleRequest(request))[1];
-    const result = TitleDetailView.fromJson(Application.arrayBufferToUTF8String(response));
+    const result = await this.getTitleDetail(sourceManga.mangaId);
 
     return [...(result.firstChapterList ?? []), ...(result.lastChapterList ?? [])]
       .reverse()
       .filter((chapter) => !chapter.isExpired)
-      .map((chapter) => chapter.toSChapter(sourceManga));
+      .map((chapter) => chapter.toSChapter(sourceManga, result.title?.language));
   }
 
   async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
@@ -111,10 +134,10 @@ export class MangaPlusExtension implements ExtensionImpl<typeof MangaPlusConfig>
       throw new Error(langPopup(result.error, Language.ENGLISH)?.body ?? "Unknown error");
     }
 
-    const pages = result.success.mangaViewer?.pages
-      .map((page) => page.mangaPage)
-      .filter((page) => page)
-      .map((page) => (page?.encryptionKey ? `${page?.imageUrl}#${page?.encryptionKey}` : ""));
+    const pages =
+      result.success.mangaViewer?.pages.flatMap((page) =>
+        page.mangaPage ? [toMangaPageUrl(page.mangaPage)] : [],
+      ) ?? [];
 
     return {
       id: chapter.chapterId,
@@ -144,27 +167,7 @@ export class MangaPlusExtension implements ExtensionImpl<typeof MangaPlusConfig>
         languages.includes(title.language ?? Language.ENGLISH),
       );
 
-    const titles: SearchResultItem[] = [];
-    const collectedIds: string[] = [];
-
-    for (const item of results ?? []) {
-      const mangaId = item.titleId.toString();
-      const title = item.name;
-      const author = item.author;
-      const image = item.portraitImageUrl;
-
-      if (!mangaId || !title || collectedIds.includes(mangaId)) continue;
-
-      titles.push({
-        mangaId: mangaId,
-        title: title,
-        subtitle: author,
-        imageUrl: image,
-        contentRating: ContentRating.EVERYONE,
-      });
-    }
-
-    return { items: titles };
+    return { items: toSearchResultItems(results ?? []) };
   }
 
   async getPopularTitles(): Promise<PagedResults<SearchResultItem>> {
@@ -186,27 +189,7 @@ export class MangaPlusExtension implements ExtensionImpl<typeof MangaPlusConfig>
       languages.includes(title.language ?? Language.ENGLISH),
     );
 
-    const titles: SearchResultItem[] = [];
-    const collectedIds: string[] = [];
-
-    for (const item of results ?? []) {
-      const mangaId = item.titleId.toString();
-      const title = item.name;
-      const author = item.author;
-      const image = item.portraitImageUrl;
-
-      if (!mangaId || !title || collectedIds.includes(mangaId)) continue;
-
-      titles.push({
-        mangaId: mangaId,
-        title: title,
-        subtitle: author,
-        imageUrl: image,
-        contentRating: ContentRating.EVERYONE,
-      });
-    }
-
-    return { items: titles };
+    return { items: toSearchResultItems(results ?? []) };
   }
 
   async getLatestUpdates(): Promise<PagedResults<SearchResultItem>> {
@@ -230,27 +213,7 @@ export class MangaPlusExtension implements ExtensionImpl<typeof MangaPlusConfig>
       .map((title) => title.title)
       .filter((title) => languages.includes(title.language ?? Language.ENGLISH));
 
-    const titles: SearchResultItem[] = [];
-    const collectedIds: string[] = [];
-
-    for (const item of results ?? []) {
-      const mangaId = item.titleId.toString();
-      const title = item.name;
-      const author = item.author;
-      const image = item.portraitImageUrl;
-
-      if (!mangaId || !title || collectedIds.includes(mangaId)) continue;
-
-      titles.push({
-        mangaId: mangaId,
-        title: title,
-        subtitle: author,
-        imageUrl: image,
-        contentRating: ContentRating.EVERYONE,
-      });
-    }
-
-    return { items: titles };
+    return { items: toSearchResultItems(results ?? []) };
   }
 
   async getSearchResults(
@@ -259,8 +222,9 @@ export class MangaPlusExtension implements ExtensionImpl<typeof MangaPlusConfig>
   ): Promise<PagedResults<SearchResultItem>> {
     const title = query.title ?? "";
 
+    const filter = title ? `&filter=${encodeURIComponent(title)}` : "";
     const request = {
-      url: `${API_URL}/title_list/allV2?format=JSON&${title ? "filter=" + encodeURI(title) + "&" : ""}format=json`,
+      url: `${API_URL}/title_list/allV2?format=json${filter}`,
       method: "GET",
     };
 
@@ -281,27 +245,7 @@ export class MangaPlusExtension implements ExtensionImpl<typeof MangaPlusConfig>
           title.author?.toLowerCase().includes(ltitle) || title.name.toLowerCase().includes(ltitle),
       );
 
-    const titles: SearchResultItem[] = [];
-    const collectedIds: string[] = [];
-
-    for (const item of results ?? []) {
-      const mangaId = item.titleId.toString();
-      const title = item.name;
-      const author = item.author;
-      const image = item.portraitImageUrl;
-
-      if (!mangaId || !title || collectedIds.includes(mangaId)) continue;
-
-      titles.push({
-        mangaId: mangaId,
-        title: title,
-        subtitle: author,
-        imageUrl: image,
-        contentRating: ContentRating.EVERYONE,
-      });
-    }
-
-    return { items: titles, metadata };
+    return { items: toSearchResultItems(results ?? []), metadata };
   }
 
   // Utility

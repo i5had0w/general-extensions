@@ -5,6 +5,7 @@ import {
   ContentRating,
   type JSONObject,
   type Chapter as SourceChapter,
+  type SearchResultItem,
   type SourceManga,
 } from "@paperback/types";
 
@@ -106,6 +107,52 @@ export enum Language {
   VIETNAMESE = "VIETNAMESE",
 }
 
+export function toLanguageCode(language?: Language): string {
+  switch (language) {
+    case Language.SPANISH:
+      return "es";
+    case Language.FRENCH:
+      return "fr";
+    case Language.INDONESIAN:
+      return "id";
+    case Language.PORTUGUESE_BR:
+      return "pt-BR";
+    case Language.RUSSIAN:
+      return "ru";
+    case Language.THAI:
+      return "th";
+    case Language.VIETNAMESE:
+      return "vi";
+    default:
+      return "en";
+  }
+}
+
+export function toMangaPageUrl(page: { imageUrl: string; encryptionKey?: string }): string {
+  return page.encryptionKey ? `${page.imageUrl}#${page.encryptionKey}` : page.imageUrl;
+}
+
+export function toSearchResultItems(titles: Title[]): SearchResultItem[] {
+  const collectedIds = new Set<string>();
+  const results: SearchResultItem[] = [];
+
+  for (const item of titles) {
+    const mangaId = item.titleId.toString();
+    if (!mangaId || !item.name || collectedIds.has(mangaId)) continue;
+
+    collectedIds.add(mangaId);
+    results.push({
+      mangaId,
+      title: item.name,
+      subtitle: item.author,
+      imageUrl: item.portraitImageUrl,
+      contentRating: ContentRating.EVERYONE,
+    });
+  }
+
+  return results;
+}
+
 export class Title {
   titleId: number;
   name: string;
@@ -121,11 +168,13 @@ export class Title {
     portraitImageUrl: string,
     landscapeImageUrl: string,
     author?: string,
+    language: Language = Language.ENGLISH,
   ) {
     this.titleId = titleId;
     this.name = name;
     this.portraitImageUrl = portraitImageUrl;
     this.landscapeImageUrl = landscapeImageUrl;
+    this.language = language;
 
     if (author) this.author = author;
   }
@@ -149,10 +198,8 @@ export class TitleDetailView {
   chaptersDescending = true;
 
   private get isWebtoon(): boolean {
-    return (
-      this.firstChapterList.every((chapter) => chapter.isVerticalOnly) &&
-      this.lastChapterList.every((chapter) => chapter.isVerticalOnly)
-    );
+    const chapters = [...this.firstChapterList, ...this.lastChapterList];
+    return chapters.length > 0 && chapters.every((chapter) => chapter.isVerticalOnly);
   }
 
   private get isOneShot(): boolean {
@@ -165,19 +212,19 @@ export class TitleDetailView {
   }
 
   private get chapterCount(): number {
-    return this.firstChapterList?.length + this.lastChapterList?.length;
+    return this.firstChapterList.length + this.lastChapterList.length;
   }
 
   private get isReEdition(): boolean {
-    return this.viewingPeriodDescription?.search(TitleDetailView.REEDITION_REGEX) != 0;
+    return TitleDetailView.REEDITION_REGEX.test(this.viewingPeriodDescription);
   }
 
   private get isCompleted(): boolean {
-    return this.nonAppearanceInfo?.search(TitleDetailView.COMPLETED_REGEX) != 0 || this.isOneShot;
+    return TitleDetailView.COMPLETED_REGEX.test(this.nonAppearanceInfo) || this.isOneShot;
   }
 
   private get isOnHiatus(): boolean {
-    return this.nonAppearanceInfo?.search(TitleDetailView.HIATUS_REGEX) != 0;
+    return TitleDetailView.HIATUS_REGEX.test(this.nonAppearanceInfo);
   }
 
   private get genres(): string[] {
@@ -214,6 +261,7 @@ export class TitleDetailView {
       title.portraitImageUrl,
       title.landscapeImageUrl,
       title.author,
+      title.language,
     );
     obj.titleImageUrl = json.titleImageUrl;
     obj.overview = json.overview;
@@ -221,12 +269,14 @@ export class TitleDetailView {
     obj.nextTimeStamp = json.nextTimeStamp;
     obj.viewingPeriodDescription = json.viewingPeriodDescription;
     obj.nonAppearanceInfo = json.nonAppearanceInfo;
-    obj.firstChapterList = json.chapterListGroup
-      ?.flatMap((a) => a.firstChapterList ?? [])
-      .map((chapter) => Object.assign(new Chapter(1, 1, "", 1, 1), chapter));
-    obj.lastChapterList = json.chapterListGroup
-      ?.flatMap((a) => a.lastChapterList ?? [])
-      .map((chapter) => Object.assign(new Chapter(1, 1, "", 1, 1), chapter));
+    obj.firstChapterList =
+      json.chapterListGroup
+        ?.flatMap((a) => a.firstChapterList ?? [])
+        .map((chapter) => Object.assign(new Chapter(1, 1, "", 1, 1), chapter)) ?? [];
+    obj.lastChapterList =
+      json.chapterListGroup
+        ?.flatMap((a) => a.lastChapterList ?? [])
+        .map((chapter) => Object.assign(new Chapter(1, 1, "", 1, 1), chapter)) ?? [];
 
     return obj;
   }
@@ -260,9 +310,9 @@ export class TitleDetailView {
     };
   }
 
-  private static COMPLETED_REGEX = /completado|complete|completo/;
+  private static COMPLETED_REGEX = /completado|complete|completo/i;
   private static HIATUS_REGEX = /on a hiatus/i;
-  private static REEDITION_REGEX = /revival|remasterizada/;
+  private static REEDITION_REGEX = /revival|remasterizada/i;
 }
 
 interface MangaViewer {
@@ -309,13 +359,13 @@ class Chapter {
     return this.subTitle == null;
   }
 
-  toSChapter(sourceManga: SourceManga): SourceChapter {
+  toSChapter(sourceManga: SourceManga, language?: Language): SourceChapter {
     const chapNum = parseFloat(this.name.slice(this.name.lastIndexOf("#") + 1));
 
     return {
       chapterId: this.chapterId.toString(),
       sourceManga: sourceManga,
-      langCode: "en", //TODODODO
+      langCode: toLanguageCode(language),
       title: this.subTitle ? this.subTitle : "",
       chapNum: isNaN(chapNum) ? 0 : chapNum,
       sortingIndex: isNaN(chapNum) ? -1 : chapNum,
